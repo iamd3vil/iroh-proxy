@@ -150,6 +150,38 @@ pub fn load_or_create_key(path: impl AsRef<Path>) -> Result<SecretKey> {
     }
 }
 
+/// Returns `ring`'s crypto provider with Graviola's hybrid post-quantum `X25519MLKEM768` key
+/// exchange preferred when the CPU supports Graviola's required instructions. Classical groups
+/// stay as fallback for older peers and n0 relays/discovery.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if graviola_cpu_supported() {
+        provider.kx_groups.insert(0, rustls_graviola::kx::X25519MLKEM768);
+    }
+    Arc::new(provider)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn graviola_cpu_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("adx")
+            && std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+            && std::arch::is_aarch64_feature_detected!("sha2")
+    }
+}
+
 /// Binds an iroh endpoint with `key`, for [`Client::with_endpoint`].
 ///
 /// `relay`: your own iroh-relay in preference to n0's public ones, which are only used while it
@@ -157,7 +189,9 @@ pub fn load_or_create_key(path: impl AsRef<Path>) -> Result<SecretKey> {
 /// setting it on the server alone is enough; a client left on n0 still gets QUIC address
 /// discovery from n0 for hole punching.
 pub async fn bind(key: SecretKey, relay: Option<RelayUrl>) -> Result<Endpoint> {
-    let mut b = Endpoint::builder(presets::N0).secret_key(key);
+    let mut b = Endpoint::builder(presets::N0)
+        .crypto_provider(crypto_provider())
+        .secret_key(key);
     if let Some(url) = &relay {
         b = b.relay_mode(RelayMode::custom([url.clone()]));
     }
@@ -890,5 +924,85 @@ mod tests {
             let got = parse_invite(&format!("\"{code}\".")).unwrap();
             assert_eq!((got.server, got.token.as_str(), got.relay), (server, token, Some(relay)));
         }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn pq_key_exchange_negotiates_and_falls_back() {
+        let provider = crypto_provider();
+        if !graviola_cpu_supported() {
+            assert!(provider.kx_groups.iter().all(|g| g.name() != rustls::NamedGroup::X25519MLKEM768));
+            return;
+        }
+        assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert!(provider.kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519));
+
+        let bind_local = |p: Arc<rustls::crypto::CryptoProvider>| async move {
+            Endpoint::builder(presets::Empty)
+                .crypto_provider(p)
+                .alpns(vec![ALPN.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .unwrap()
+        };
+
+        let mut pq_only = rustls::crypto::ring::default_provider();
+        pq_only.kx_groups = vec![rustls_graviola::kx::X25519MLKEM768];
+        let pq_server = bind_local(Arc::new(pq_only)).await;
+        let pq_addr = pq_server.addr();
+
+        let accept_once = |ep: Endpoint| {
+            tokio::spawn(async move {
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let msg = recv.read_to_end(64).await.unwrap();
+                send.write_all(&msg).await.unwrap();
+                send.finish().unwrap();
+                conn.closed().await;
+            })
+        };
+
+        // Hybrid client connects to PQ-only server using X25519MLKEM768.
+        let srv = accept_once(pq_server.clone());
+        let client = bind_local(provider.clone()).await;
+        let conn = client.connect(pq_addr.clone(), ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"pq-ok").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(64).await.unwrap(), b"pq-ok");
+        conn.close(0u32.into(), b"done");
+        srv.await.unwrap();
+
+        // Classical-only ring client is rejected by the PQ-only server's TLS handshake.
+        let classical_only = Arc::new(rustls::crypto::ring::default_provider());
+        let classical_client = bind_local(classical_only.clone()).await;
+        let reject_task = tokio::spawn({
+            let pq_server = pq_server.clone();
+            async move {
+                if let Some(inc) = pq_server.accept().await {
+                    let _ = inc.await;
+                }
+            }
+        });
+        assert!(classical_client.connect(pq_addr, ALPN).await.is_err());
+        reject_task.abort();
+        classical_client.close().await;
+        pq_server.close().await;
+
+        // Hybrid client falls back to classical kx for classical-only peers.
+        let classical_server = bind_local(classical_only).await;
+        let classical_addr = classical_server.addr();
+        let srv = accept_once(classical_server.clone());
+        let conn = client.connect(classical_addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"classic-ok").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(64).await.unwrap(), b"classic-ok");
+        conn.close(0u32.into(), b"done");
+        srv.await.unwrap();
+
+        client.close().await;
+        classical_server.close().await;
     }
 }
