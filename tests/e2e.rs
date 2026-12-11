@@ -189,3 +189,52 @@ async fn dead_relay_falls_back_to_n0() {
     let url = homed.await.expect("no relay after falling back");
     assert_ne!(url.host_str(), Some("relay.invalid"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_node_carries_socks_and_udp_but_not_to_the_lan_by_default() {
+    let (lan_key, public_key, client_key) = (Key::generate(), Key::generate(), Key::generate());
+    let (tcp_addr, udp_addr) = (echo_server().await, udp_echo_server().await);
+    let exit = |lan| ServerConfig { exit_node: true, exit_lan: lan, allowed: [client_key.public()].into(), ..Default::default() };
+    let lan_router = serve(lan_key.clone(), None, exit(true)).await.unwrap();
+    let public_router = serve(public_key.clone(), None, exit(false)).await.unwrap();
+    lan_router.endpoint().online().await;
+    public_router.endpoint().online().await;
+
+    let ep = bind(client_key, None).await.unwrap();
+    let client = Client::with_endpoint(ep.clone(), lan_key.public());
+    assert!(iroh_proxy::offers_exit(&client.listing().await.unwrap()));
+
+    // SOCKS5 CONNECT to the echo server, by domain name (resolved on the exit node).
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks = l.local_addr().unwrap();
+    tokio::spawn(iroh_proxy::socks::serve(l, client.clone()));
+    let port = tcp_addr.rsplit_once(':').unwrap().1.parse::<u16>().unwrap();
+    let mut s = TcpStream::connect(socks).await.unwrap();
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    let mut buf = [0; 2];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(buf, [5, 0]);
+    s.write_all(&[&[5, 1, 0, 3, 9][..], b"localhost", &port.to_be_bytes()].concat()).await.unwrap();
+    let mut rep = [0; 10];
+    timeout(Duration::from_secs(20), s.read_exact(&mut rep)).await.unwrap().unwrap();
+    assert_eq!(rep[1], 0, "socks connect succeeds");
+    s.write_all(b"hello").await.unwrap();
+    let mut got = [0; 5];
+    s.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"hello");
+
+    let (flow, mut replies) = client.udp_flow_to(udp_addr.parse().unwrap()).unwrap();
+    let mut echoed = None;
+    for _ in 0..5 {
+        flow.send(b"out").await.unwrap();
+        if let Ok(Some(r)) = timeout(Duration::from_secs(4), replies.recv()).await {
+            echoed = Some(r);
+            break;
+        }
+    }
+    assert_eq!(echoed.as_deref(), Some(&b"out"[..]), "udp out through the exit");
+
+    let public = Client::with_endpoint(ep, public_key.public());
+    assert!(public.connect_to(&tcp_addr).await.is_err(), "loopback is off limits without exit_lan");
+    assert!(public.connect_to("localhost:1").await.is_err());
+}

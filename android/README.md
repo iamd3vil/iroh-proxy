@@ -71,6 +71,19 @@ Limits: Android allows one VPN at a time, and a Private DNS setting with a speci
 (Settings → Network → Private DNS) bypasses the app's DNS, so names won't resolve; "Automatic"
 works.
 
+## Exit node
+
+A server with `exit_node = true` in `server.toml` shows an **Exit node** row, off by default.
+Turning it on sends all of the phone's traffic through that server, like a Tailscale exit node:
+the VPN routes everything, and DNS goes to the server's DNS service if it offers one, otherwise to
+the server's own resolvers. If several servers are exit nodes, the first one in the list is used.
+
+Limits: only TCP and UDP over IPv4 are carried. IPv6 is dropped so it can't bypass the exit, and
+ping doesn't work. The server only lets traffic reach public addresses unless it sets
+`exit_lan = true`, so the phone's own Wi-Fi network (printers, the router) isn't reachable while
+the exit is on. If the server doesn't answer DNS within 4 seconds, lookups fall back to the
+network's DNS, which bypasses the exit.
+
 ## Using the server's DNS (e.g. AdGuard Home)
 
 A server can offer a TCP DNS service as the phone's DNS, like Tailscale's DNS setting. Running

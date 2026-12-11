@@ -58,7 +58,8 @@ class ProxyService : VpnService() {
         worker.execute {
             val result = runCatching {
                 Native.setRelay(prefs.relay)
-                Native.start(prefs.keyPath, spec ?: savedSpec(prefs)).also { if (vpn) startVpn() }
+                val s = spec ?: savedSpec(prefs)
+                Native.start(prefs.keyPath, s).also { if (vpn) startVpn(exit = s.lines().any { it == "exit" }) }
             }
             main.post {
                 State.connecting = false
@@ -114,8 +115,9 @@ class ProxyService : VpnService() {
         return Svc.spec(chosen) { prefs.port(it) ?: it.port }
     }
 
-    /** Routes only the VPN range through us; we are the phone's DNS (see android/native/src/vpn.rs). */
-    private fun startVpn() {
+    /** Routes the VPN range through us, or everything with an [exit] node; we are the phone's DNS
+     *  (see android/native/src/vpn.rs). */
+    private fun startVpn(exit: Boolean) {
         // DNS servers of every real (non-VPN) network; the forwarder asks them all and takes the
         // first answer, so ones unreachable from the current route don't matter.
         val servers = ConcurrentHashMap<Network, List<String>>()
@@ -140,7 +142,10 @@ class ProxyService : VpnService() {
         val tun = Builder()
             .setSession("iroh proxy")
             .addAddress("198.18.0.1", 16)
-            .addRoute("198.18.0.0", 16)
+            .apply {
+                // IPv6 is routed too, but dropped, so it can't bypass the exit node.
+                if (exit) addRoute("0.0.0.0", 0).addRoute("::", 0) else addRoute("198.18.0.0", 16)
+            }
             .addDnsServer("198.18.0.2")
             .setMtu(1500)
             .addDisallowedApplication(packageName) // iroh and forwarded DNS use the real network

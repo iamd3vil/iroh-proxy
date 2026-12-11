@@ -161,9 +161,12 @@ fun App() {
     // A UDP service next to a TCP one of the same name (e.g. HTTP/3 for a web proxy) isn't shown
     // separately; it follows the TCP one's switch.
     val twinOf = { s: Svc -> if (s.udp) all.firstOrNull { !it.udp && it.server == s.server && it.name == s.name } else null }
-    val chosen = all.filter { enabled[(twinOf(it) ?: it).key] ?: true }
+    val chosen = all.filter { enabled[(twinOf(it) ?: it).key] ?: !it.exit }
     val dns = chosen.firstOrNull { it.dns } // the first server (in list order) offering DNS handles it
     val dnsServer = dns?.let { d -> servers.firstOrNull { it.id == d.server }?.label(advertised[d.server]) }
+    val exit = chosen.firstOrNull { it.exit } // likewise the first chosen exit node
+    val exitServer = exit?.let { x -> servers.firstOrNull { it.id == x.server }?.label(advertised[x.server]) }
+    val serviceCount = chosen.count { twinOf(it) == null && !it.exit }
 
     fun connect() {
         error = null
@@ -211,9 +214,10 @@ fun App() {
                 connecting = state.connecting,
                 canConnect = chosen.isNotEmpty(),
                 loading = loading.isNotEmpty(),
-                summary = "${chosen.count { twinOf(it) == null }} service${if (chosen.count { twinOf(it) == null } == 1) "" else "s"} from " +
+                summary = "$serviceCount service${if (serviceCount == 1) "" else "s"} from " +
                     "${servers.size} server${if (servers.size == 1) "" else "s"}" +
-                    (dnsServer?.let { "\nDNS through $it" } ?: ""),
+                    (dnsServer?.let { "\nDNS through $it" } ?: "") +
+                    (exitServer?.let { "\nAll traffic through $it" } ?: ""),
                 error = state.error ?: error,
                 onToggle = { if (state.running) ProxyService.stop(ctx) else connect() },
             )
@@ -228,6 +232,7 @@ fun App() {
                     enabled = enabled,
                     forwards = state.forwards,
                     dnsKey = dns?.key,
+                    exitKey = exit?.key,
                     path = paths[srv.id],
                     onEnabled = { s, on -> enabled[s.key] = on; prefs.setEnabled(s, on) },
                     onRetry = { refresh(srv.id) },
@@ -256,9 +261,14 @@ fun App() {
             title = { Text("One more step") },
             text = {
                 Text(
-                    "To open services by their usual web address, this app sets up a VPN on your phone. " +
-                        "It only carries traffic for your servers. Everything else goes through your normal " +
-                        "connection, untouched.\n\nAndroid will ask you to confirm.",
+                    if (exit != null) {
+                        "To send this phone's traffic through $exitServer, this app sets up a VPN on your phone." +
+                            "\n\nAndroid will ask you to confirm."
+                    } else {
+                        "To open services by their usual web address, this app sets up a VPN on your phone. " +
+                            "It only carries traffic for your servers. Everything else goes through your normal " +
+                            "connection, untouched.\n\nAndroid will ask you to confirm."
+                    },
                 )
             },
             confirmButton = {
@@ -417,6 +427,7 @@ private fun ServerServices(
     enabled: Map<String, Boolean>,
     forwards: Map<String, String?>,
     dnsKey: String?,
+    exitKey: String?,
     path: PathInfo?,
     onEnabled: (Svc, Boolean) -> Unit,
     onRetry: () -> Unit,
@@ -455,6 +466,7 @@ private fun ServerServices(
                         running = running,
                         forward = forwards[s.key],
                         dnsInUse = s.key == dnsKey,
+                        exitInUse = s.key == exitKey,
                     )
                 }
             }
@@ -493,6 +505,7 @@ private fun ServiceRow(
     running: Boolean,
     forward: String?,
     dnsInUse: Boolean,
+    exitInUse: Boolean,
 ) {
     val ctx = LocalContext.current
     var open by remember { mutableStateOf(false) }
@@ -505,12 +518,12 @@ private fun ServiceRow(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    svc.name.replaceFirstChar { it.uppercase() },
+                    if (svc.exit) "Exit node" else svc.name.replaceFirstChar { it.uppercase() },
                     style = MaterialTheme.typography.titleMedium,
                     color = if (enabled) Color.Unspecified else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    usage(svc, enabled, running, forward, dnsInUse),
+                    usage(svc, enabled, running, forward, dnsInUse, exitInUse),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
@@ -534,7 +547,12 @@ private fun ServiceRow(
         AnimatedVisibility(open && !running) {
             Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (svc.dns) "Use it for this phone's DNS" else "Use this service", Modifier.weight(1f))
+                    val label = when {
+                        svc.exit -> "Send all traffic through this server"
+                        svc.dns -> "Use it for this phone's DNS"
+                        else -> "Use this service"
+                    }
+                    Text(label, Modifier.weight(1f))
                     Switch(checked = enabled, onCheckedChange = onEnabled)
                 }
                 if (!svc.needsVpn) {
@@ -558,7 +576,8 @@ private fun ServiceRow(
                     }
                 }
                 Text(
-                    "${if (svc.udp) "UDP" else "TCP"} · port ${svc.port} on the server",
+                    if (svc.exit) "TCP and UDP over IPv4. IPv6 is blocked while it's on."
+                    else "${if (svc.udp) "UDP" else "TCP"} · port ${svc.port} on the server",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -568,8 +587,11 @@ private fun ServiceRow(
 }
 
 /** One line on how to reach [svc]. */
-private fun usage(svc: Svc, enabled: Boolean, running: Boolean, forward: String?, dnsInUse: Boolean): String = when {
+private fun usage(svc: Svc, enabled: Boolean, running: Boolean, forward: String?, dnsInUse: Boolean, exitInUse: Boolean): String = when {
     !enabled -> "Turned off"
+    svc.exit && !exitInUse -> "Not in use: another server is the exit node"
+    svc.exit && running -> "All of this phone's traffic goes through this server"
+    svc.exit -> "Will send all of this phone's traffic through this server"
     svc.dns && !dnsInUse -> "Not in use: another server handles DNS"
     svc.dns && running -> "Handles this phone's DNS (e.g. ad blocking)"
     svc.dns -> "Will handle this phone's DNS (e.g. ad blocking)"

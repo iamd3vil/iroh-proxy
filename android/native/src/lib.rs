@@ -14,7 +14,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use iroh_proxy::{
-    Client, Endpoint, InviteRejected, PeerId, RelayUrl, Service, bind, load_or_create_key, parse_invite, parse_relay, parse_services,
+    Client, Endpoint, InviteRejected, PeerId, RelayUrl, Service, bind, load_or_create_key, offers_exit, parse_invite, parse_relay,
+    parse_services,
 };
 use jni::{
     JNIEnv,
@@ -34,6 +35,8 @@ struct Session {
     clients: HashMap<PeerId, Arc<Client>>,
     /// What [`start`] was asked to forward; VPN mode routes these services' hostnames.
     services: Vec<(Arc<Client>, Service)>,
+    /// The server all other traffic goes out through, if the user chose one.
+    exit: Option<Arc<Client>>,
 }
 
 impl Session {
@@ -42,7 +45,7 @@ impl Session {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let relay = RELAY.lock().unwrap().clone();
         let ep = rt.block_on(async { bind(key, relay).await })?;
-        Ok(Self { rt, ep, clients: HashMap::new(), services: vec![] })
+        Ok(Self { rt, ep, clients: HashMap::new(), services: vec![], exit: None })
     }
 
     fn client(&mut self, server: &str) -> Result<Arc<Client>> {
@@ -134,6 +137,9 @@ fn start(key_path: &str, spec: &str) -> Result<String> {
     }
     for (server, body) in sections {
         let client = s.client(server)?;
+        if offers_exit(&body) && s.exit.is_none() {
+            s.exit = Some(client.clone());
+        }
         s.services.extend(parse_services(&body).into_iter().map(|svc| (client.clone(), svc)));
     }
     let out = s.rt.block_on(async {
@@ -161,15 +167,17 @@ fn start_vpn(fd: i32) -> Result<()> {
     let session = SESSION.lock().unwrap();
     let s = session.as_ref().context("not connected")?;
     let table = vpn::Table::new(&s.services);
-    // The first server (in the user's order) offering DNS handles it.
+    // The first server (in the user's order) offering DNS handles it, else the exit node's resolvers.
     let dns = s.services.iter().find(|(_, svc)| svc.dns).map(|(c, svc)| (c.clone(), svc.name.clone()));
+    let dns = dns.or_else(|| s.exit.clone().map(|c| (c, "!dns".to_owned())));
+    let exit = s.exit.clone();
     // With neither hostnames nor DNS (e.g. Always-on VPN), it still forwards DNS to the network.
     if let Some((client, _)) = &dns {
         let client = client.clone();
         s.rt.spawn(async move { _ = client.services().await }); // connect now, not on the first lookup
     }
     s.rt.spawn(async move {
-        if let Err(e) = vpn::run(fd, table, dns).await {
+        if let Err(e) = vpn::run(fd, table, dns, exit).await {
             log(&format!("vpn: {e:#}"));
         }
     });

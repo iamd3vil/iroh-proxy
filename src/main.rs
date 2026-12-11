@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use iroh_proxy::{
     Client, InviteRejected, PeerId, RelayUrl, ServerConfig, Service, bind, create_invite, de_relay, dns, invite_code, load_or_create_key,
-    parse_invite,
+    offers_exit, parse_invite, parse_services, socks,
 };
 use serde::Deserialize;
 
@@ -62,6 +62,9 @@ struct ClientConfig {
     /// Resolvers for names the servers don't handle ("ip" or "ip:port"); default: the system's,
     /// from /etc/resolv.conf (minus `dns` itself).
     upstream_dns: Option<Vec<String>>,
+    /// Run a SOCKS5 proxy here (e.g. "127.0.0.1:1080") whose connections leave through the
+    /// first server that is an exit node. Loopback only: it has no authentication.
+    socks: Option<SocketAddr>,
 }
 
 /// How long to wait for each server's service list.
@@ -74,20 +77,30 @@ async fn connect(cfg: ClientConfig) -> Result<()> {
     if servers.is_empty() {
         bail!("no `server` or `servers` in the config");
     }
+    if let Some(a) = cfg.socks.filter(|a| !a.ip().is_loopback()) {
+        bail!("socks = \"{a}\": must be a loopback address, as the proxy has no authentication");
+    }
     let ep = bind(load_or_create_key(&cfg.key_file)?, cfg.relay).await?;
     println!("client id: {} (add to each server's `allowed`)", ep.id());
     let clients: Vec<_> = servers.iter().map(|s| Client::with_endpoint(ep.clone(), *s)).collect();
 
     // Discover all servers at once; a slow or offline one shouldn't hold up the rest.
     let mut found = vec![vec![]; clients.len()];
+    let mut exit = None;
     let mut asks = tokio::task::JoinSet::new();
     for (i, c) in clients.iter().enumerate() {
         let c = c.clone();
-        asks.spawn(async move { (i, tokio::time::timeout(DISCOVERY_TIMEOUT, c.services()).await) });
+        asks.spawn(async move { (i, tokio::time::timeout(DISCOVERY_TIMEOUT, c.listing()).await) });
     }
     while let Some(Ok((i, res))) = asks.join_next().await {
         match res {
-            Ok(Ok(list)) => found[i] = list,
+            Ok(Ok(listing)) => {
+                found[i] = parse_services(&listing);
+                // The first server in config order that offers it.
+                if offers_exit(&listing) && exit.is_none_or(|e| i < e) {
+                    exit = Some(i);
+                }
+            }
             Ok(Err(e)) => eprintln!("{}: service discovery failed ({e:#})", servers[i].fmt_short()),
             Err(_) => eprintln!("{}: service discovery timed out", servers[i].fmt_short()),
         }
@@ -165,6 +178,12 @@ async fn connect(cfg: ClientConfig) -> Result<()> {
                 eprintln!("dns: {e:#}");
             }
         });
+    }
+    if let Some(addr) = cfg.socks {
+        let Some(i) = exit else { bail!("socks: none of the servers is an exit node (`exit_node = true`)") };
+        let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding socks {addr}"))?;
+        println!("socks5 {addr} -> exit via {}", servers[i].fmt_short());
+        tokio::spawn(socks::serve(listener, clients[i].clone()));
     }
     tokio::signal::ctrl_c().await?;
     Ok(())

@@ -6,10 +6,11 @@
 //! it doesn't answer) to the real network's resolvers. TCP to `virtual IP:port` is terminated here
 //! by smoltcp and streamed to the service with that hostname and port (on whichever server offers
 //! it); UDP to it (e.g. HTTP/3) is carried as datagrams to the UDP service of that name and port;
-//! anything else is refused.
+//! anything else is refused, unless an exit node is in use: then the VPN routes everything, and
+//! TCP and UDP to any other address go out through that server (IPv6 is dropped).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map},
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     os::fd::{AsRawFd, OwnedFd},
@@ -19,7 +20,7 @@ use std::{
 
 use anyhow::Result;
 use iroh_proxy::{
-    Client, Service,
+    Client, Service, UdpFlow,
     dns::{self, Names},
 };
 use smoltcp::{
@@ -58,10 +59,14 @@ const UDP_FLOW_IDLE: Duration = Duration::from_secs(60);
 /// The real network's DNS servers, for names that aren't ours. Set from the Android side.
 static UPSTREAM: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
 
+/// Whether `ip` is in the VPN's own range (virtual IPs, DNS), which never goes to the exit node.
+fn in_net(ip: Ipv4Addr) -> bool {
+    u32::from(ip) >> (32 - NET.1) == u32::from(NET.0) >> (32 - NET.1)
+}
+
 pub fn set_upstream(mut servers: Vec<SocketAddr>) {
     // Never ourselves: that would loop (and can't work, as the app bypasses its own VPN).
-    let ours = |ip: &Ipv4Addr| u32::from(*ip) >> (32 - NET.1) == u32::from(NET.0) >> (32 - NET.1);
-    servers.retain(|s| !matches!(s, SocketAddr::V4(v4) if ours(v4.ip())));
+    servers.retain(|s| !matches!(s, SocketAddr::V4(v4) if in_net(*v4.ip())));
     crate::info(&format!("dns upstream: {servers:?}"));
     *UPSTREAM.lock().unwrap() = servers;
 }
@@ -125,8 +130,8 @@ struct UdpConn {
 
 /// Starts carrying the flow `key` to `service`: packets sent on the returned channel go to the
 /// service, its replies come back to the phone through `out`. Ends when the channel is dropped.
-fn udp_bridge(key: (SocketAddrV4, SocketAddrV4), client: &Arc<Client>, service: &str, out: mpsc::Sender<UdpOut>) -> Option<UdpConn> {
-    let (flow, mut replies) = client.udp_flow(service).ok()?;
+fn udp_bridge(key: (SocketAddrV4, SocketAddrV4), flow: Result<(UdpFlow, mpsc::Receiver<Vec<u8>>)>, out: mpsc::Sender<UdpOut>) -> Option<UdpConn> {
+    let (flow, mut replies) = flow.ok()?;
     let (to_service, mut packets) = mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
         loop {
@@ -243,7 +248,7 @@ fn sys(n: isize) -> io::Result<usize> {
 }
 
 /// Serves the TUN `fd` until it fails or the task is dropped (which closes it, ending the VPN).
-pub async fn run(fd: OwnedFd, table: Table<Arc<Client>>, tunnel_dns: Option<TunnelDns>) -> Result<()> {
+pub async fn run(fd: OwnedFd, table: Table<Arc<Client>>, tunnel_dns: Option<TunnelDns>, exit: Option<Arc<Client>>) -> Result<()> {
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
         libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
@@ -309,16 +314,18 @@ pub async fn run(fd: OwnedFd, table: Table<Arc<Client>>, tunnel_dns: Option<Tunn
                 IpProtocol::Udp => {
                     let Ok(udp) = UdpPacket::new_checked(ip.payload()) else { continue };
                     let key = (SocketAddrV4::new(src_ip, udp.src_port()), SocketAddrV4::new(dst_ip, udp.dst_port()));
-                    if let Some((client, service)) = table.udp_ports.get(&key.1) {
-                        if !flows.contains_key(&key)
-                            && let Some(conn) = udp_bridge(key, client, service, udp_tx.clone())
-                        {
-                            flows.insert(key, conn);
+                    if let hash_map::Entry::Vacant(slot) = flows.entry(key) {
+                        let flow = match table.udp_ports.get(&key.1) {
+                            Some((client, service)) => Some(client.udp_flow(service)),
+                            None => exit.as_ref().filter(|_| !in_net(dst_ip)).map(|c| c.udp_flow_to(key.1.into())),
+                        };
+                        if let Some(conn) = flow.and_then(|f| udp_bridge(key, f, udp_tx.clone())) {
+                            slot.insert(conn);
                         }
-                        if let Some(f) = flows.get_mut(&key) {
-                            f.last = Instant::now();
-                            _ = f.to_service.try_send(udp.payload().to_vec()); // full: dropped, like UDP
-                        }
+                    }
+                    if let Some(f) = flows.get_mut(&key) {
+                        f.last = Instant::now();
+                        _ = f.to_service.try_send(udp.payload().to_vec()); // full: dropped, like UDP
                         continue;
                     }
                 }
@@ -326,7 +333,8 @@ pub async fn run(fd: OwnedFd, table: Table<Arc<Client>>, tunnel_dns: Option<Tunn
                     if let Ok(tcp) = TcpPacket::new_checked(ip.payload()) {
                         let key = (SocketAddrV4::new(src_ip, tcp.src_port()), SocketAddrV4::new(dst_ip, tcp.dst_port()));
                         if tcp.syn() && !tcp.ack() && !conns.contains_key(&key)
-                            && let Some((client, service)) = table.ports.get(&key.1)
+                            && let Some((client, service)) = (table.ports.get(&key.1).map(|(c, s)| (c, Some(s.as_str()))))
+                                .or_else(|| exit.as_ref().filter(|_| !in_net(dst_ip)).map(|c| (c, None)))
                             && let Some(conn) = accept(key.1, service, client, &notify, &mut sockets)
                         {
                             conns.insert(key, conn);
@@ -346,15 +354,16 @@ pub async fn run(fd: OwnedFd, table: Table<Arc<Client>>, tunnel_dns: Option<Tunn
     }
 }
 
-/// A listening socket for a SYN to `dst`, plus a task streaming the connection to `service`.
-fn accept(dst: SocketAddrV4, service: &str, client: &Arc<Client>, notify: &Arc<Notify>, sockets: &mut SocketSet) -> Option<Conn> {
+/// A listening socket for a SYN to `dst`, plus a task streaming the connection to `service`, or
+/// to `dst` itself through the exit node `client` if there's no service.
+fn accept(dst: SocketAddrV4, service: Option<&str>, client: &Arc<Client>, notify: &Arc<Notify>, sockets: &mut SocketSet) -> Option<Conn> {
     let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; TCP_BUF]), tcp::SocketBuffer::new(vec![0; TCP_BUF]));
     sock.set_nagle_enabled(false);
     sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
     sock.listen(IpListenEndpoint { addr: Some(IpAddress::Ipv4(*dst.ip())), port: dst.port() }).ok()?;
     let (to_service, up) = mpsc::channel(16);
     let (down, from_service) = mpsc::channel(16);
-    tokio::spawn(bridge(client.clone(), service.to_owned(), up, down, notify.clone()));
+    tokio::spawn(bridge(client.clone(), service.map(str::to_owned), dst, up, down, notify.clone()));
     Some(Conn {
         handle: sockets.add(sock),
         to_service: Some(to_service),
@@ -421,17 +430,21 @@ fn pump(conns: &mut HashMap<(SocketAddrV4, SocketAddrV4), Conn>, sockets: &mut S
     });
 }
 
-/// Streams one phone-side connection to `service`. Ends (closing the phone side) when either
-/// side is done; errors such as the service being down just close the connection.
+/// Streams one phone-side connection to `service` (or out to `dst` with none). Ends (closing the
+/// phone side) when either side is done; errors such as the service being down just close it.
 async fn bridge(
     client: Arc<Client>,
-    service: String,
+    service: Option<String>,
+    dst: SocketAddrV4,
     mut up: mpsc::Receiver<Vec<u8>>,
     down: mpsc::Sender<Vec<u8>>,
     notify: Arc<Notify>,
 ) {
     let res = async {
-        let (mut send, mut recv) = client.connect(&service).await?;
+        let (mut send, mut recv) = match &service {
+            Some(s) => client.connect(s).await?,
+            None => client.connect_to(&dst.to_string()).await?,
+        };
         let n = notify.clone();
         let to_service = async {
             while let Some(d) = up.recv().await {
@@ -457,7 +470,7 @@ async fn bridge(
         anyhow::Ok(())
     };
     if let Err(e) = res.await {
-        crate::log(&format!("{service}: {e:#}"));
+        crate::log(&format!("{}: {e:#}", service.unwrap_or_else(|| dst.to_string())));
     }
     notify.notify_one();
 }

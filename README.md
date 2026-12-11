@@ -26,7 +26,7 @@ Tailscale builds a full Layer 3 mesh network across your devices. That is great 
 | Running alongside a VPN | Works next to Tailscale, WireGuard, or a work VPN on desktop. | Competes for the OS VPN slot and routing table. |
 | App embedding | Available as a Rust crate with `Client` and `forward_in_background`. | Requires the Tailscale daemon or tsnet in Go. |
 
-The tradeoffs go both ways. Tailscale is the better pick if you want machines to talk freely across arbitrary ports, need subnet routing or exit nodes, want MagicDNS and Tailscale SSH, or need packaged apps for iOS and macOS. `iroh-proxy` only forwards named services, has a CLI and an Android app, and carries UDP as QUIC datagrams, which top out around 1160 bytes over a relay.
+The tradeoffs go both ways. Tailscale is the better pick if you want machines to talk freely across arbitrary ports, need subnet routing or a desktop-wide exit node, want MagicDNS and Tailscale SSH, or need packaged apps for iOS and macOS. `iroh-proxy` only forwards named services, has a CLI and an Android app, and carries UDP as QUIC datagrams, which top out around 1160 bytes over a relay.
 
 ## Build
 
@@ -134,6 +134,8 @@ allowed = [                           # optional; combined with state_dir/allowe
   "0123456789abcdef...",
 ]
 dns = "adguard"                       # optional; TCP service offered as client DNS
+exit_node = true                      # optional; clients may send any traffic out through here
+exit_lan = false                      # optional; exit traffic may also reach this machine and its LAN
 
 [services]
 proxy = "192.168.1.10:443"
@@ -158,6 +160,7 @@ servers = [                           # or single `server = "..."`
   "0123456789abcdef...",
 ]
 dns = "127.0.0.1:5353"                # optional; local UDP+TCP DNS server
+socks = "127.0.0.1:1080"              # optional; SOCKS5 proxy out through the first exit node
 upstream_dns = ["192.168.1.1", "1.1.1.1:53"] # optional; defaults to /etc/resolv.conf
 
 [forwards]
@@ -178,6 +181,12 @@ If a server defines `[hostnames]` for a reverse proxy or offers a TCP DNS server
 3. If the tunnel DNS times out after 4 seconds or fails, queries fall back to `upstream_dns` or `/etc/resolv.conf`.
 
 On desktop, if a hostname service listens on a privileged port such as `443`, either run `iroh-proxy connect` with permission to bind that port or map `[forwards]` to match what your browser connects to. On Android, the app handles hostname routing on `198.18.0.0/16` through a local VPN without root; see [android/README.md](android/README.md).
+
+## Exit node
+
+With `exit_node = true`, a server lets its clients send arbitrary TCP and UDP traffic out through it, like a Tailscale exit node. Exit traffic can only reach public addresses unless `exit_lan = true`, which also opens loopback, private and link-local addresses on the server's side.
+
+On desktop, set `socks = "127.0.0.1:1080"` in `client.toml` and point apps at it. The proxy supports SOCKS5 CONNECT without authentication, so it must listen on a loopback address. Domain names are resolved by the exit node when the app sends them, as with `curl --proxy socks5h://127.0.0.1:1080`. The Android app instead routes all of the phone's traffic through the exit node; see [android/README.md](android/README.md).
 
 ## Custom relay and fallback
 
@@ -200,4 +209,5 @@ The protocol runs on ALPN `iroh-proxy/0`:
 - **TCP stream.** One QUIC bidirectional stream per connection, prefixed with `u8 len` and the UTF-8 service name, followed by raw bytes in both directions.
 - **Discovery.** A stream with length `0` returns `tcp|udp <port> <name>`, `host <pattern> <name>`, `dns <name>`, and `name <server name>` lines until EOF.
 - **Invite redemption.** An unallowlisted peer has 10 seconds to open one stream named `!invite <token>`. The server replies `ok` or `invalid` and closes the connection.
+- **Exit node.** A stream named `!tcp <host:port>` connects there and the server answers one `0` byte once connected. A UDP flow named `!udp <ip:port>` goes there. A stream named `!dns` takes TCP-framed DNS queries for the server's resolvers. The listing has an `exit` line.
 - **UDP datagram.** Client to server frames are `u32 flow` + `u8 len` + service name + payload. Server to client frames are `u32 flow` + payload.

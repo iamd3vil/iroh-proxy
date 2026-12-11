@@ -5,16 +5,20 @@
 //! service, where port is the target's port (a suggested local port), then one
 //! `host <pattern> <name>\n` line per hostname a service answers for (see [`Service::hostnames`]),
 //! then `dns <name>\n` if a TCP service is offered as clients' DNS server (see [`Service::dns`]),
-//! then `name <server name>\n` if the server has one, then EOF.
+//! then `exit\n` if the server is an exit node, then `name <server name>\n` if it has one, then EOF.
 //! Invites: a client that isn't allowed yet may open one bi-stream named `!invite <token>`; the
 //! server answers `ok` (and allows it from then on) or `invalid`, then closes the connection.
 //! UDP: one QUIC datagram per UDP packet. Client -> server: `u32 flow` + `u8 len` + service name +
 //! payload; server -> client: `u32 flow` + payload. A flow is one client-side source address.
+//! Exit node: a TCP stream named `!tcp <host:port>` connects there; the server answers one `0`
+//! byte once connected, then raw bytes. A UDP flow named `!udp <ip:port>` goes there. A stream
+//! named `!dns` takes TCP-framed DNS queries for the server's own resolvers. Only public
+//! addresses are reachable unless the server allows its LAN (see [`ServerConfig::exit_lan`]).
 
 use std::{
     collections::{HashMap, HashSet},
     io::Write as _,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -28,6 +32,7 @@ use serde::Deserialize;
 pub use iroh::Endpoint;
 
 pub mod dns;
+pub mod socks;
 use iroh::{
     EndpointId, RelayMode, SecretKey, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream, presets},
@@ -75,6 +80,7 @@ fn listing(cfg: &ServerConfig) -> String {
     host_lines.sort();
     lines.extend(host_lines);
     lines.extend(dns.map(|d| format!("dns {d}\n")));
+    lines.extend(cfg.exit_node.then(|| "exit\n".to_owned()));
     lines.extend(cfg.name.as_ref().map(|n| format!("name {n}\n")));
     lines.concat()
 }
@@ -109,6 +115,11 @@ pub fn parse_services(s: &str) -> Vec<Service> {
         svc.dns = true;
     }
     services
+}
+
+/// Whether a listing's server is an exit node (see [`Client::connect_to`]).
+pub fn offers_exit(listing: &str) -> bool {
+    listing.lines().any(|l| l == "exit")
 }
 
 /// The server's name from a listing, if it has one.
@@ -299,6 +310,13 @@ pub struct ServerConfig {
     /// Client ids allowed to connect, besides those that redeemed an invite.
     #[serde(default)]
     pub allowed: HashSet<EndpointId>,
+    /// Lets clients send any traffic out through this server (`!tcp`, `!udp`, `!dns`).
+    #[serde(default)]
+    pub exit_node: bool,
+    /// Lets exit traffic reach private, loopback and link-local addresses too (this machine and
+    /// its LAN); otherwise only public ones.
+    #[serde(default)]
+    pub exit_lan: bool,
     /// Shown to clients as this server's name.
     pub name: Option<String>,
     /// Where invites and the clients that redeemed them are kept (`invites`, `allowed`).
@@ -442,7 +460,7 @@ impl ProtocolHandler for Proxy {
         let who = if label.is_empty() { peer.fmt_short().to_string() } else { format!("{label} ({})", peer.fmt_short()) };
         eprintln!("connected {who}");
         log_paths(conn.clone());
-        tokio::spawn(serve_datagrams(conn.clone(), Arc::new(self.cfg.udp_services.clone())));
+        tokio::spawn(serve_datagrams(conn.clone(), self.cfg.clone()));
         while let Ok((send, recv)) = conn.accept_bi().await {
             let this = self.clone();
             let who = who.clone();
@@ -471,6 +489,27 @@ impl Proxy {
         if name.starts_with("!invite ") {
             // Already allowed: nothing to redeem.
             send.write_all(b"ok").await?;
+            send.finish()?;
+            return Ok(());
+        }
+        if let Some(dest) = name.strip_prefix("!tcp ") {
+            let addrs = exit_addrs(&self.cfg, dest).await?;
+            let mut tcp = TcpStream::connect(&addrs[..]).await.with_context(|| format!("exit -> {dest}"))?;
+            send.write_u8(0).await?;
+            copy_bidirectional(&mut join(recv, send), &mut tcp).await?;
+            return Ok(());
+        }
+        if name == "!dns" {
+            if !self.cfg.exit_node {
+                bail!("not an exit node");
+            }
+            while let Ok(len) = recv.read_u16().await {
+                let mut query = vec![0; len as usize];
+                recv.read_exact(&mut query).await?;
+                let upstream = dns::system_upstream(SocketAddr::from(([0, 0, 0, 0], 0)));
+                let reply = dns::forward(&query, None, &upstream, |w| eprintln!("{w}")).await;
+                send.write_all(&[&(reply.len() as u16).to_be_bytes()[..], &reply].concat()).await?;
+            }
             send.finish()?;
             return Ok(());
         }
@@ -522,7 +561,43 @@ impl Proxy {
 
 type ServerFlows = Arc<std::sync::Mutex<HashMap<u32, Arc<UdpSocket>>>>;
 
-async fn serve_datagrams(conn: Connection, udp: Arc<HashMap<String, String>>) {
+/// Where exit traffic to `dest` ("host:port") may go: its addresses that the server allows.
+async fn exit_addrs(cfg: &ServerConfig, dest: &str) -> Result<Vec<SocketAddr>> {
+    if !cfg.exit_node {
+        bail!("not an exit node");
+    }
+    let addrs: Vec<_> = tokio::net::lookup_host(dest).await.with_context(|| format!("resolving {dest}"))?.collect();
+    let allowed: Vec<_> = addrs.into_iter().filter(|a| cfg.exit_lan || is_public(a.ip())).collect();
+    if allowed.is_empty() {
+        bail!("exit -> {dest}: not a public address");
+    }
+    Ok(allowed)
+}
+
+/// Not loopback, private, link-local, CGNAT, multicast or otherwise reserved.
+// ponytail: misses NAT64 (64:ff9b::/96) and 6to4 prefixes that embed private IPv4s.
+fn is_public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || a >= 240
+                || (a == 100 && b & 0xc0 == 64) // 100.64.0.0/10, e.g. Tailscale
+                || (a == 198 && b & 0xfe == 18)) // 198.18.0.0/15, the Android VPN's range
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments()[0];
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || s & 0xfe00 == 0xfc00 || s & 0xffc0 == 0xfe80)
+        }
+    }
+}
+
+async fn serve_datagrams(conn: Connection, cfg: Arc<ServerConfig>) {
     let peer = conn.remote_id().fmt_short();
     let flows = ServerFlows::default();
     while let Ok(d) = conn.read_datagram().await {
@@ -533,7 +608,7 @@ async fn serve_datagrams(conn: Connection, udp: Arc<HashMap<String, String>>) {
         let sock = flows.lock().unwrap().get(&flow).cloned();
         let sock = match sock {
             Some(s) => s,
-            None => match udp_flow(&conn, &udp, flow, name, flows.clone()).await {
+            None => match udp_flow(&conn, &cfg, flow, name, flows.clone()).await {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("{peer}: {e:#}");
@@ -546,10 +621,15 @@ async fn serve_datagrams(conn: Connection, udp: Arc<HashMap<String, String>>) {
 }
 
 /// Opens a UDP socket to the service's target and relays its replies back as datagrams.
-async fn udp_flow(conn: &Connection, udp: &HashMap<String, String>, flow: u32, name: &[u8], flows: ServerFlows) -> Result<Arc<UdpSocket>> {
+async fn udp_flow(conn: &Connection, cfg: &ServerConfig, flow: u32, name: &[u8], flows: ServerFlows) -> Result<Arc<UdpSocket>> {
     let name = String::from_utf8_lossy(name);
-    let Some(target) = udp.get(name.as_ref()) else { bail!("unknown udp service {name:?}") };
-    let addr = tokio::net::lookup_host(target).await?.next().with_context(|| format!("resolving {target}"))?;
+    let addr = match name.strip_prefix("!udp ") {
+        Some(dest) => exit_addrs(cfg, dest).await?[0],
+        None => {
+            let Some(target) = cfg.udp_services.get(name.as_ref()) else { bail!("unknown udp service {name:?}") };
+            tokio::net::lookup_host(target).await?.next().with_context(|| format!("resolving {target}"))?
+        }
+    };
     let sock = UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
     sock.connect(addr).await?;
     let sock = Arc::new(sock);
@@ -710,6 +790,15 @@ impl Client {
         Ok((send, recv))
     }
 
+    /// Opens a TCP connection to `dest` ("ip:port", or "host:port" resolved by the server) out
+    /// through the server, if it is an exit node (see [`offers_exit`]). Fails if the server
+    /// can't connect.
+    pub async fn connect_to(&self, dest: &str) -> Result<(SendStream, RecvStream)> {
+        let (send, mut recv) = self.connect(&format!("!tcp {dest}")).await?;
+        recv.read_u8().await.with_context(|| format!("exit -> {dest}: refused (see the server's log)"))?;
+        Ok((send, recv))
+    }
+
     /// Sends one DNS message to the TCP DNS `service` (RFC 1035 framing: a 2-byte length, then
     /// the message) and returns the reply.
     pub async fn dns_query(&self, service: &str, query: &[u8]) -> Result<Vec<u8>> {
@@ -821,6 +910,11 @@ impl Client {
         Ok((UdpFlow { client: self.clone(), id, service: service.to_owned() }, rx))
     }
 
+    /// A UDP flow to `dest` out through the server, if it is an exit node; see [`Self::udp_flow`].
+    pub fn udp_flow_to(self: &Arc<Self>, dest: SocketAddr) -> Result<(UdpFlow, tokio::sync::mpsc::Receiver<Vec<u8>>)> {
+        self.udp_flow(&format!("!udp {dest}"))
+    }
+
     /// Relays UDP packets received on `sock` to the `service` UDP service on the server, and its
     /// replies back to each sender.
     pub async fn forward_udp(self: Arc<Self>, service: String, sock: UdpSocket) -> Result<()> {
@@ -923,6 +1017,20 @@ mod tests {
             let code = invite_code(server, token, Some(&relay));
             let got = parse_invite(&format!("\"{code}\".")).unwrap();
             assert_eq!((got.server, got.token.as_str(), got.relay), (server, token, Some(relay)));
+        }
+    }
+
+    #[test]
+    fn exit_reaches_only_public_addresses() {
+        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "::ffff:1.1.1.1"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.100.1.1", "0.0.0.0",
+            "255.255.255.255", "224.0.0.1", "198.18.0.2", "::1", "::", "fd00::1", "fe80::1", "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
     }
 
