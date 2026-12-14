@@ -139,7 +139,7 @@ class ProxyService : VpnService() {
             .build()
         getSystemService(ConnectivityManager::class.java).registerNetworkCallback(realNetworks, watch)
         dnsWatch = watch
-        val tun = Builder()
+        val builder = Builder()
             .setSession("iroh proxy")
             .addAddress("198.18.0.1", 16)
             .apply {
@@ -149,7 +149,12 @@ class ProxyService : VpnService() {
             .addDnsServer("198.18.0.2")
             .setMtu(1500)
             .addDisallowedApplication(packageName) // iroh and forwarded DNS use the real network
-            .establish() ?: error("VPN permission was revoked")
+        for (app in Prefs(this).excludedApps) {
+            // Apps the user chose to keep off the VPN, e.g. Android Auto, which won't connect to
+            // the car while a VPN is up. Skips ones uninstalled since.
+            runCatching { builder.addDisallowedApplication(app) }
+        }
+        val tun = builder.establish() ?: error("VPN permission was revoked")
         Native.startVpn(tun.detachFd())
     }
 

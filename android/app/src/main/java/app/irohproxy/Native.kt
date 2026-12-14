@@ -154,6 +154,11 @@ class Prefs(ctx: Context) {
         if (port == null || port == svc.port) remove("port:${svc.key}") else putInt("port:${svc.key}", port)
     }.apply()
 
+    /** Package names of apps whose traffic (and DNS) skips the VPN, e.g. Android Auto. */
+    var excludedApps: Set<String>
+        get() = p.getStringSet("excluded_apps", null).orEmpty()
+        set(v) = p.edit().putStringSet("excluded_apps", v).apply()
+
     /** Services are on until turned off; an exit node is off until turned on. */
     fun enabled(svc: Svc) = p.getBoolean("on:${svc.key}", !svc.exit)
     fun setEnabled(svc: Svc, on: Boolean) = p.edit().putBoolean("on:${svc.key}", on).apply()

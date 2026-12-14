@@ -28,7 +28,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -37,6 +40,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -121,6 +125,8 @@ fun App() {
     var adding by remember { mutableStateOf(false) }
     var relay by remember { mutableStateOf(prefs.relay) }
     var editingRelay by remember { mutableStateOf(false) }
+    var excluded by remember { mutableStateOf(prefs.excludedApps) }
+    var pickingApps by remember { mutableStateOf(false) }
     var explainVpn by remember { mutableStateOf<Intent?>(null) } // Android's consent screen, after ours
     val state = ProxyService.State
     var pending by remember { mutableStateOf<String?>(null) } // spec waiting for VPN consent
@@ -244,8 +250,10 @@ fun App() {
                 clientId = clientId,
                 running = state.running,
                 relay = relay,
+                excluded = excluded.size,
                 onAdd = { adding = true },
                 onRelay = { editingRelay = true },
+                onExclude = { pickingApps = true },
                 onRemove = { srv ->
                     saveServers(servers - srv)
                     services.remove(srv.id)
@@ -287,6 +295,18 @@ fun App() {
                 relay = prefs.relay // an invite may have set it
                 saveServers(servers + srv)
                 refresh(srv.id)
+            },
+        )
+    }
+
+    if (pickingApps) {
+        AppPicker(
+            current = excluded,
+            onDismiss = { pickingApps = false },
+            onSave = { apps ->
+                pickingApps = false
+                prefs.excludedApps = apps
+                excluded = apps
             },
         )
     }
@@ -641,8 +661,10 @@ private fun Manage(
     clientId: String,
     running: Boolean,
     relay: String,
+    excluded: Int,
     onAdd: () -> Unit,
     onRelay: () -> Unit,
+    onExclude: () -> Unit,
     onRemove: (Server) -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -696,7 +718,94 @@ private fun Manage(
         OutlinedButton(onClick = {
             runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS)) }
         }) { Text("Open VPN settings") }
+        Text("Apps that skip the VPN", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
+        Text(
+            "Some apps, like Android Auto, misbehave while any VPN is on. Apps chosen here use your normal " +
+                "connection and DNS, so they can't reach services by name. " +
+                when (excluded) {
+                    0 -> "None chosen."
+                    1 -> "1 app chosen."
+                    else -> "$excluded apps chosen."
+                },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedButton(onClick = onExclude, enabled = !running) { Text("Choose apps") }
+        if (running) {
+            Text(
+                "Disconnect to change the relay or these apps.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
+}
+
+/** An installed app, for [AppPicker]. */
+private data class AppEntry(val pkg: String, val label: String)
+
+/** Picks the apps to keep off the VPN; [current] are their package names. */
+@Composable
+private fun AppPicker(current: Set<String>, onDismiss: () -> Unit, onSave: (Set<String>) -> Unit) {
+    val ctx = LocalContext.current
+    var apps by remember { mutableStateOf<List<AppEntry>?>(null) }
+    var chosen by remember { mutableStateOf(current) }
+    var query by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val pm = ctx.packageManager
+            pm.getInstalledApplications(0)
+                .filter { it.packageName != ctx.packageName }
+                .map { AppEntry(it.packageName, pm.getApplicationLabel(it).toString()) }
+                // Chosen ones first; sorted once so rows don't jump around while ticking them.
+                .sortedWith(compareBy({ it.pkg !in current }, { it.label.lowercase() }))
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Apps that skip the VPN") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search, e.g. Android Auto") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val list = apps
+                if (list == null) {
+                    CircularProgressIndicator(Modifier.size(24.dp))
+                } else {
+                    val q = query.trim()
+                    val shown = list.filter { q.isEmpty() || it.label.contains(q, true) || it.pkg.contains(q, true) }
+                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        items(shown, key = { it.pkg }) { app ->
+                            val on = app.pkg in chosen
+                            Row(
+                                Modifier.fillMaxWidth().clickable { chosen = if (on) chosen - app.pkg else chosen + app.pkg },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked = on, onCheckedChange = null, modifier = Modifier.padding(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        app.pkg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { onSave(chosen) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

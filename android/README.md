@@ -67,6 +67,10 @@ fit on a direct path with a normal MTU but not through a relay (about 1160 bytes
 (e.g. a Tailscale address); there browsers fall back to TCP on their own. The server logs what a
 path carries when it has to drop a packet.
 
+Some apps misbehave while any VPN is up; wireless Android Auto, for one, won't connect to the
+car. Pick them under **Apps that skip the VPN**: they keep the normal network and its DNS (so they
+can't use these hostnames). Applies from the next connect.
+
 Limits: Android allows one VPN at a time, and a Private DNS setting with a specific hostname
 (Settings → Network → Private DNS) bypasses the app's DNS, so names won't resolve; "Automatic"
 works.
