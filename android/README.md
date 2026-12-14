@@ -125,8 +125,24 @@ Gradle runs `build-native.sh` first, which cross-compiles `native/` into `app/sr
 
 ### Release build
 
-`./gradlew assembleRelease` gives a shrunk APK at `app/build/outputs/apk/release/app-release.apk`,
-signed with the key named in `keystore.properties` (gitignored; without it the APK is unsigned):
+Install `just` and [`age`](https://github.com/FiloSottile/age#ssh-keys) alongside the build tools
+above. From the repository root, run:
+
+```sh
+just android-release
+```
+
+This writes the signed APK to `android/app/build/outputs/apk/release/app-release.apk`. The recipe
+uses `~/.ssh/id_ed25519` to decrypt `android/release-signing.tar.age` into a private temporary
+directory and removes that directory when the build exits. On another machine, set
+`ANDROID_SIGNING_IDENTITY` to the path of the matching SSH private key if it lives elsewhere.
+Set `JAVA_HOME` to your JDK if Java is unavailable on `PATH`.
+
+Any copy of the matching SSH private key can decrypt the Android signing key. Keep backups of
+the signing credentials and the SSH identity.
+
+For manual signing with a local keystore, run `./gradlew assembleRelease` from `android/` with a
+gitignored `keystore.properties` file in that directory:
 
 ```properties
 storeFile=/path/to/release.jks

@@ -7,8 +7,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Release signing: storeFile, storePassword, keyAlias, keyPassword. Kept out of git.
-val signing = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { f ->
+val signingOverride = providers.gradleProperty("androidSigningProperties").orNull?.let { rootProject.file(it) }
+val signingFile = signingOverride ?: rootProject.file("keystore.properties").takeIf { it.isFile }
+val signing = signingFile?.let { f ->
     Properties().apply { f.inputStream().use { load(it) } }
 }
 
@@ -33,7 +34,8 @@ android {
 
     signingConfigs {
         if (signing != null) create("release") {
-            storeFile = file(signing.getProperty("storeFile"))
+            val storeDir = signingOverride?.parentFile ?: projectDir
+            storeFile = storeDir.resolve(signing.getProperty("storeFile"))
             storePassword = signing.getProperty("storePassword")
             keyAlias = signing.getProperty("keyAlias")
             keyPassword = signing.getProperty("keyPassword")
